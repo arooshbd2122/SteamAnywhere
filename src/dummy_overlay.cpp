@@ -29,16 +29,33 @@
 //
 //   -help                        Show usage in a messagebox, then exit
 //
+//   -steam                       Required ONLY if the parent-process check
+//                                 (below) can't confirm Steam launched this.
+//                                 Add it to Launch Options if you ever see
+//                                 the "must be run through Steam" popup
+//                                 despite launching it from your Library.
+//
 // Example Steam Launch Options:
 //   -monitor=0 -timer=7200 -log
 //
+// LAUNCH-SOURCE CHECK:
+//   On start, this checks whether its parent process is steam.exe (Steam
+//   launches games as direct child processes, so this is detectable via
+//   the standard process snapshot APIs — no official API for it, but this
+//   is the same technique overlay/launcher tools commonly rely on). If the
+//   parent isn't steam.exe, a normal double-click shows a popup explaining
+//   this is meant to run through Steam, then exits — it won't silently sit
+//   there invisible if someone just clicks it by accident. If Steam ever
+//   changes its launch mechanism and this check stops recognizing it, add
+//   -steam to Launch Options to skip the check entirely.
+//
 // BUILD (MSVC Developer Command Prompt):
-//   cl /O2 /MT /EHsc dummy_overlay_v3.cpp d3d9.lib user32.lib gdi32.lib shcore.lib shell32.lib /Fe:SteamAnywhere.exe /link /SUBSYSTEM:WINDOWS
+//   cl /O2 /MT /EHsc /std:c++17 dummy_overlay.cpp d3d9.lib user32.lib gdi32.lib shcore.lib shell32.lib psapi.lib /Fe:SteamAnywhere.exe /link /SUBSYSTEM:WINDOWS
 //
 // BUILD (MinGW-w64):
-//   g++ dummy_overlay_v3.cpp -o SteamAnywhere.exe -ld3d9 -lgdi32 -luser32 -lshcore -lshell32 -mwindows -O2 -static
+//   g++ dummy_overlay.cpp -o SteamAnywhere.exe -ld3d9 -lgdi32 -luser32 -lshcore -lshell32 -lpsapi -mwindows -O2 -static -std=c++17
 
-#define NOMINMAX
+#define NOMINMAX  // windows.h's own max/min macros break std::max/std::clamp below
 #include <windows.h>
 #include <d3d9.h>
 #include <shellscalingapi.h>
@@ -49,10 +66,13 @@
 #include <sstream>
 #include <algorithm>
 #include <cwctype>
+#include <tlhelp32.h>
+#include <psapi.h>
 
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "shcore.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "psapi.lib")
 
 // ---------------- config (parsed from launch args) ----------------
 
@@ -63,6 +83,7 @@ struct Config {
     bool logging = false;
     bool listMonitors = false;
     bool showHelp = false;
+    bool skipLaunchCheck = false;  // -steam : bypass the parent-process check
 };
 
 static Config g_cfg;
@@ -116,6 +137,8 @@ static void ParseArgs() {
             g_cfg.listMonitors = true;
         } else if (key == L"help" || key == L"h" || key == L"?") {
             g_cfg.showHelp = true;
+        } else if (key == L"steam") {
+            g_cfg.skipLaunchCheck = true;
         }
     }
 
@@ -133,6 +156,7 @@ static void ShowHelp() {
         L"-list-monitors        Show monitor indices + resolutions, then exit\n"
         L"-log                  Write debug log to %TEMP%\\SteamAnywhere.log\n"
         L"-help                 This screen\n\n"
+        L"-steam                Skip the launched-by-Steam check\n\n"
         L"Set these in Steam: right-click SteamAnywhere -> Properties -> "
         L"General -> Launch Options.\n"
         L"Example: -monitor=0 -timer=7200 -log",
@@ -224,6 +248,92 @@ static ScreenRect ResolveTargetRect() {
     }
 
     return { bbox.left, bbox.top, bbox.right - bbox.left, bbox.bottom - bbox.top };
+}
+
+// ---------------- launch-source check ----------------
+
+// Finds this process's parent PID via a toolhelp snapshot. There's no
+// official "GetParentProcess" API — this snapshot-walk is the standard
+// technique every launcher/overlay tool uses for this.
+static DWORD GetParentProcessId() {
+    DWORD pid = GetCurrentProcessId();
+    DWORD parentPid = 0;
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == pid) {
+                parentPid = pe.th32ParentProcessID;
+                break;
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return parentPid;
+}
+
+static std::wstring GetProcessExeName(DWORD pid) {
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) return L"";
+
+    wchar_t path[MAX_PATH] = {};
+    DWORD size = MAX_PATH;
+    std::wstring result;
+    if (QueryFullProcessImageNameW(hProc, 0, path, &size)) {
+        std::wstring full(path);
+        size_t slash = full.find_last_of(L"\\/");
+        result = (slash == std::wstring::npos) ? full : full.substr(slash + 1);
+    }
+    CloseHandle(hProc);
+    return result;
+}
+
+// Returns true if we're confident Steam launched this process directly.
+static bool LaunchedByValidSource() {
+    DWORD parentPid = GetParentProcessId();
+    if (parentPid == 0) return false;
+
+    std::wstring parentExe = GetProcessExeName(parentPid);
+    std::transform(parentExe.begin(), parentExe.end(), parentExe.begin(), ::towlower);
+
+    // Steam always spawns Non-Steam Game shortcuts as a direct child of
+    // steam.exe itself.
+    return parentExe == L"steam.exe";
+}
+
+static void ShowMustRunThroughSteamPopup() {
+    MessageBoxW(nullptr,
+        L"SteamAnywhere is meant to be launched through Steam, not run directly.\n\n"
+        L"Add it as a Non-Steam Game (Steam -> Add a Game -> Add a Non-Steam "
+        L"Game), enable 'Enable Steam Overlay' in its Properties, then launch "
+        L"it from your Library.\n\n"
+        L"If you ARE launching it through Steam and still see this message, "
+        L"Steam may have changed how it starts games — add -steam to this "
+        L"shortcut's Launch Options to skip this check entirely.",
+        L"SteamAnywhere", MB_OK | MB_ICONINFORMATION);
+}
+
+// ---------------- overlay-hook diagnostic ----------------
+
+// Steam injects GameOverlayRenderer(64).dll into any process it launches
+// with overlay enabled. Checking for it tells us, definitively, whether
+// Steam even attempted to hook this process — the single most useful
+// fact when the overlay isn't showing up and we need to know if the
+// problem is on Steam's side (never tried) or this exe's side (tried,
+// something about our device/window stopped it from working).
+static void LogOverlayHookStatus() {
+    if (!g_cfg.logging) return;
+    bool hooked = (GetModuleHandleW(L"GameOverlayRenderer64.dll") != nullptr)
+               || (GetModuleHandleW(L"GameOverlayRenderer.dll") != nullptr);
+    Log(hooked
+        ? L"GameOverlayRenderer DLL detected in this process — Steam DID attempt to hook us."
+        : L"GameOverlayRenderer DLL NOT found in this process — Steam never attempted to hook us. "
+          L"Check: overlay enabled in Steam Settings > In-Game, 'Enable Steam Overlay' checked on "
+          L"this shortcut's Properties, and that it was launched via Steam's Play button (not double-clicked).");
 }
 
 // ---------------- D3D9 state ----------------
@@ -351,6 +461,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     if (g_cfg.showHelp) { ShowHelp(); return 0; }
     if (g_cfg.listMonitors) { ShowMonitorList(); return 0; }
 
+    if (!g_cfg.skipLaunchCheck && !LaunchedByValidSource()) {
+        ShowMustRunThroughSteamPopup();
+        return 0;
+    }
+
     Log(L"Starting with monitor=" + g_cfg.monitorSelector +
         L" timer=" + std::to_wstring(g_cfg.timerSeconds) +
         L" fps=" + std::to_wstring(g_cfg.fps));
@@ -373,9 +488,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
 
     ULONGLONG startTick = GetTickCount64();
     ULONGLONG frameDelayMs = 1000 / (ULONGLONG)g_cfg.fps;
+    bool hookCheckDone = false;
 
     MSG msg = {};
     while (g_running) {
+        // Give Steam ~3 seconds to inject its overlay DLL before we check
+        // for it — injection isn't instantaneous.
+        if (!hookCheckDone && (GetTickCount64() - startTick) >= 3000) {
+            LogOverlayHookStatus();
+            hookCheckDone = true;
+        }
         while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) g_running = false;
             TranslateMessage(&msg);
