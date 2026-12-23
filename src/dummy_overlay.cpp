@@ -356,7 +356,12 @@ static bool CreateD3DDevice(HWND hwnd) {
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
     pp.hDeviceWindow = hwnd;
     pp.BackBufferFormat = D3DFMT_UNKNOWN;
-    pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    // IMMEDIATE, not ONE (vsync) — an invisible, alpha-0 layered window
+    // often never gets scheduled for a vblank by DWM, which makes a
+    // vsync-locked Present() block forever. We pace frames ourselves via
+    // Sleep() in the main loop instead, so we don't depend on DWM's
+    // compositing schedule for a window nothing is ever drawn to.
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
 
     Log(L"Calling CreateDevice (HWVP)...");
     HRESULT hr = g_pD3D->CreateDevice(
@@ -510,6 +515,7 @@ static int RunApp(HINSTANCE hInstance) {
     ULONGLONG startTick = GetTickCount64();
     ULONGLONG frameDelayMs = 1000 / (ULONGLONG)g_cfg.fps;
     bool hookCheckDone = false;
+    bool firstPresentLogged = false;
 
     MSG msg = {};
     while (g_running) {
@@ -549,6 +555,11 @@ static int RunApp(HINSTANCE hInstance) {
 
         g_pDevice->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
         g_pDevice->Present(nullptr, nullptr, nullptr, nullptr);
+
+        if (!firstPresentLogged) {
+            Log(L"First Present() call completed successfully");
+            firstPresentLogged = true;
+        }
 
         Sleep((DWORD)frameDelayMs);
     }
