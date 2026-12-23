@@ -21,7 +21,7 @@ jobs:
 
       - name: Compile dummy_overlay.cpp
         run: |
-          cl /O2 /MT /EHsc src\dummy_overlay.cpp d3d9.lib user32.lib gdi32.lib shcore.lib shell32.lib /Fe:SteamAnywhere.exe /link /SUBSYSTEM:WINDOWS
+          cl /O2 /MT /EHsc /std:c++17 src\dummy_overlay.cpp d3d9.lib user32.lib gdi32.lib shcore.lib shell32.lib /Fe:SteamAnywhere.exe /link /SUBSYSTEM:WINDOWS
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
