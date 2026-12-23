@@ -561,23 +561,32 @@ static int RunApp(HINSTANCE hInstance) {
     return 0;
 }
 
+// Kept as a plain function with no SEH of its own — MSVC won't allow
+// __try to share a function with C++ objects that need unwinding
+// (std::wstring, etc.), so everything past "we know the exception code"
+// has to happen outside the __except block itself.
+static int HandleCrash(DWORD exceptionCode) {
+    wchar_t buf[128];
+    swprintf_s(buf, L"CRASH caught, exception code=0x%08X", exceptionCode);
+    g_cfg.logging = true; // force this one line out even if -log wasn't passed
+    Log(buf);
+    MessageBoxW(nullptr,
+        L"SteamAnywhere crashed. A crash log was written to "
+        L"%TEMP%\\SteamAnywhere.log — check it or share it for help.",
+        L"SteamAnywhere — Crash", MB_OK | MB_ICONERROR);
+    return 1;
+}
+
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+    DWORD crashCode = 0;
+
     // Structured exception handling wrapper: if anything in RunApp hard
     // crashes (access violation, etc.) instead of failing gracefully, this
-    // catches it and writes the exception code to the log before exiting,
-    // rather than the process just vanishing with no clue why.
+    // catches it so we see why instead of the process just vanishing.
     __try {
         return RunApp(hInstance);
     }
-    __except (EXCEPTION_EXECUTE_HANDLER) {
-        wchar_t buf[128];
-        swprintf_s(buf, L"CRASH caught, exception code=0x%08X", GetExceptionCode());
-        g_cfg.logging = true; // force this one line out even if -log wasn't passed
-        Log(buf);
-        MessageBoxW(nullptr,
-            L"SteamAnywhere crashed. A crash log was written to "
-            L"%TEMP%\\SteamAnywhere.log — check it or share it for help.",
-            L"SteamAnywhere — Crash", MB_OK | MB_ICONERROR);
-        return 1;
+    __except (crashCode = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+        return HandleCrash(crashCode);
     }
 }
