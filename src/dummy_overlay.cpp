@@ -1,0 +1,417 @@
+// SteamAnywhere.exe — invisible Steam overlay target, controlled entirely
+// through launch arguments (Steam: right-click game -> Properties ->
+// General -> Launch Options).
+//
+// ARGUMENTS (prefix with - or -- or /, value after = or :):
+//
+//   -monitor=all                Cover every monitor (default)
+//   -monitor=primary            Cover only the primary monitor
+//   -monitor=0,2                Cover only monitor indices 0 and 2
+//                                (bounding box of the selected monitors —
+//                                 one window can't cover disjoint regions)
+//
+//   -timer=1800                 Auto-close after this many seconds
+//                                (default 0 = run forever, close manually
+//                                 from Steam)
+//
+//   -fps=15                     Internal render loop rate, 1-60
+//                                (default 15 — higher = more CPU, rarely
+//                                 needed, only here in case some setup
+//                                 needs a faster heartbeat for the hook)
+//
+//   -list-monitors               Show detected monitor indices + resolutions
+//                                 in a messagebox, then exit (use this once
+//                                 to figure out indices for -monitor=)
+//
+//   -log                         Write a small debug log to
+//                                 %TEMP%\SteamAnywhere.log (what args were
+//                                 parsed, device lost/reset events, etc.)
+//
+//   -help                        Show usage in a messagebox, then exit
+//
+// Example Steam Launch Options:
+//   -monitor=0 -timer=7200 -log
+//
+// BUILD (MSVC Developer Command Prompt):
+//   cl /O2 /MT /EHsc dummy_overlay_v3.cpp d3d9.lib user32.lib gdi32.lib shcore.lib shell32.lib /Fe:SteamAnywhere.exe /link /SUBSYSTEM:WINDOWS
+//
+// BUILD (MinGW-w64):
+//   g++ dummy_overlay_v3.cpp -o SteamAnywhere.exe -ld3d9 -lgdi32 -luser32 -lshcore -lshell32 -mwindows -O2 -static
+
+#include <windows.h>
+#include <d3d9.h>
+#include <shellscalingapi.h>
+#include <shellapi.h>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
+
+#pragma comment(lib, "d3d9.lib")
+#pragma comment(lib, "shcore.lib")
+#pragma comment(lib, "shell32.lib")
+
+// ---------------- config (parsed from launch args) ----------------
+
+struct Config {
+    std::wstring monitorSelector = L"all";  // "all" | "primary" | "0,2,..."
+    int timerSeconds = 0;                   // 0 = never auto-close
+    int fps = 15;
+    bool logging = false;
+    bool listMonitors = false;
+    bool showHelp = false;
+};
+
+static Config g_cfg;
+static std::wofstream g_logFile;
+
+static void Log(const std::wstring& msg) {
+    if (!g_cfg.logging) return;
+    if (!g_logFile.is_open()) {
+        wchar_t tempPath[MAX_PATH];
+        GetTempPathW(MAX_PATH, tempPath);
+        std::wstring path = std::wstring(tempPath) + L"SteamAnywhere.log";
+        g_logFile.open(path, std::ios::app);
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t ts[32];
+    swprintf_s(ts, L"[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+    g_logFile << ts << msg << std::endl;
+    g_logFile.flush();
+}
+
+// ---------------- argument parsing ----------------
+
+static std::wstring StripPrefix(std::wstring tok) {
+    while (!tok.empty() && (tok[0] == L'-' || tok[0] == L'/')) tok.erase(0, 1);
+    return tok;
+}
+
+static void ParseArgs() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return;
+
+    for (int i = 1; i < argc; i++) {
+        std::wstring tok = StripPrefix(argv[i]);
+        size_t sep = tok.find_first_of(L"=:");
+        std::wstring key = (sep == std::wstring::npos) ? tok : tok.substr(0, sep);
+        std::wstring val = (sep == std::wstring::npos) ? L"" : tok.substr(sep + 1);
+
+        std::transform(key.begin(), key.end(), key.begin(), ::towlower);
+
+        if (key == L"monitor") {
+            g_cfg.monitorSelector = val.empty() ? L"all" : val;
+        } else if (key == L"timer") {
+            try { g_cfg.timerSeconds = std::max(0, std::stoi(val)); } catch (...) {}
+        } else if (key == L"fps") {
+            try { g_cfg.fps = std::clamp(std::stoi(val), 1, 60); } catch (...) {}
+        } else if (key == L"log") {
+            g_cfg.logging = true;
+        } else if (key == L"list-monitors" || key == L"listmonitors") {
+            g_cfg.listMonitors = true;
+        } else if (key == L"help" || key == L"h" || key == L"?") {
+            g_cfg.showHelp = true;
+        }
+    }
+
+    LocalFree(argv);
+}
+
+static void ShowHelp() {
+    MessageBoxW(nullptr,
+        L"SteamAnywhere — launch argument reference\n\n"
+        L"-monitor=all          Cover every monitor (default)\n"
+        L"-monitor=primary      Cover only the primary monitor\n"
+        L"-monitor=0,2          Cover only monitor indices 0 and 2\n"
+        L"-timer=1800           Auto-close after N seconds (0 = never, default)\n"
+        L"-fps=15               Internal render rate, 1-60 (default 15)\n"
+        L"-list-monitors        Show monitor indices + resolutions, then exit\n"
+        L"-log                  Write debug log to %TEMP%\\SteamAnywhere.log\n"
+        L"-help                 This screen\n\n"
+        L"Set these in Steam: right-click SteamAnywhere -> Properties -> "
+        L"General -> Launch Options.\n"
+        L"Example: -monitor=0 -timer=7200 -log",
+        L"SteamAnywhere — Help", MB_OK | MB_ICONINFORMATION);
+}
+
+// ---------------- monitor enumeration ----------------
+
+struct MonitorEntry {
+    RECT rect;
+    bool isPrimary;
+};
+
+static std::vector<MonitorEntry> g_monitors;
+
+static BOOL CALLBACK MonitorEnumProc(HMONITOR hMon, HDC, LPRECT, LPARAM) {
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(MONITORINFO);
+    GetMonitorInfoW(hMon, &mi);
+    MonitorEntry e;
+    e.rect = mi.rcMonitor;
+    e.isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    g_monitors.push_back(e);
+    return TRUE;
+}
+
+static void EnumerateMonitors() {
+    g_monitors.clear();
+    EnumDisplayMonitors(nullptr, nullptr, MonitorEnumProc, 0);
+    // Stable, predictable ordering: left-to-right, then top-to-bottom —
+    // EnumDisplayMonitors' own order isn't guaranteed consistent run to run.
+    std::sort(g_monitors.begin(), g_monitors.end(), [](const MonitorEntry& a, const MonitorEntry& b) {
+        if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
+        return a.rect.top < b.rect.top;
+    });
+}
+
+static void ShowMonitorList() {
+    EnumerateMonitors();
+    std::wstringstream ss;
+    ss << L"Detected monitors (use these indices with -monitor=):\n\n";
+    for (size_t i = 0; i < g_monitors.size(); i++) {
+        const auto& m = g_monitors[i];
+        ss << L"  " << i << L": " << (m.rect.right - m.rect.left) << L"x" << (m.rect.bottom - m.rect.top)
+           << L" at (" << m.rect.left << L"," << m.rect.top << L")"
+           << (m.isPrimary ? L"  [primary]" : L"") << L"\n";
+    }
+    MessageBoxW(nullptr, ss.str().c_str(), L"SteamAnywhere — Monitors", MB_OK | MB_ICONINFORMATION);
+}
+
+struct ScreenRect { int x, y, w, h; };
+
+// Resolves -monitor= into the actual screen rect (bounding box) the
+// window should cover.
+static ScreenRect ResolveTargetRect() {
+    EnumerateMonitors();
+
+    if (g_monitors.empty()) {
+        // Fallback: whatever GetSystemMetrics says the virtual desktop is.
+        return { GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
+                 GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    }
+
+    std::vector<int> selected;
+
+    if (g_cfg.monitorSelector == L"all") {
+        for (size_t i = 0; i < g_monitors.size(); i++) selected.push_back((int)i);
+    } else if (g_cfg.monitorSelector == L"primary") {
+        for (size_t i = 0; i < g_monitors.size(); i++) {
+            if (g_monitors[i].isPrimary) { selected.push_back((int)i); break; }
+        }
+        if (selected.empty()) selected.push_back(0);
+    } else {
+        // comma-separated indices, e.g. "0,2"
+        std::wstringstream ss(g_cfg.monitorSelector);
+        std::wstring item;
+        while (std::getline(ss, item, L',')) {
+            try {
+                int idx = std::stoi(item);
+                if (idx >= 0 && idx < (int)g_monitors.size()) selected.push_back(idx);
+            } catch (...) {}
+        }
+        if (selected.empty()) selected.push_back(0); // bad input -> safe fallback
+    }
+
+    RECT bbox = g_monitors[selected[0]].rect;
+    for (int idx : selected) {
+        UnionRect(&bbox, &bbox, &g_monitors[idx].rect);
+    }
+
+    return { bbox.left, bbox.top, bbox.right - bbox.left, bbox.bottom - bbox.top };
+}
+
+// ---------------- D3D9 state ----------------
+
+static LPDIRECT3D9 g_pD3D = nullptr;
+static LPDIRECT3DDEVICE9 g_pDevice = nullptr;
+static HWND g_hwnd = nullptr;
+static bool g_running = true;
+static bool g_deviceLost = false;
+static ScreenRect g_targetRect;
+
+static bool CreateD3DDevice(HWND hwnd) {
+    if (!g_pD3D) {
+        g_pD3D = Direct3DCreate9(D3D_SDK_VERSION);
+        if (!g_pD3D) return false;
+    }
+
+    D3DPRESENT_PARAMETERS pp = {};
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.hDeviceWindow = hwnd;
+    pp.BackBufferFormat = D3DFMT_UNKNOWN;
+    pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+
+    HRESULT hr = g_pD3D->CreateDevice(
+        D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
+        D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &g_pDevice);
+
+    if (FAILED(hr)) {
+        Log(L"HWVP device creation failed, falling back to software VP");
+        hr = g_pD3D->CreateDevice(
+            D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &g_pDevice);
+    }
+
+    return SUCCEEDED(hr);
+}
+
+static void ReleaseD3DDevice() {
+    if (g_pDevice) { g_pDevice->Release(); g_pDevice = nullptr; }
+}
+
+static bool RecoverDevice(HWND hwnd) {
+    Log(L"Recovering D3D device");
+    ReleaseD3DDevice();
+    return CreateD3DDevice(hwnd);
+}
+
+// ---------------- window ----------------
+
+static void RepositionToTargetRect(HWND hwnd) {
+    g_targetRect = ResolveTargetRect();
+    SetWindowPos(hwnd, HWND_TOPMOST, g_targetRect.x, g_targetRect.y,
+                 g_targetRect.w, g_targetRect.h, SWP_NOACTIVATE);
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_CLOSE:
+        case WM_DESTROY:
+            g_running = false;
+            PostQuitMessage(0);
+            return 0;
+
+        case WM_ACTIVATE:
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_DISPLAYCHANGE:
+            Log(L"WM_DISPLAYCHANGE received");
+            RepositionToTargetRect(hwnd);
+            g_deviceLost = true;
+            return 0;
+
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+                Log(L"Resume from sleep detected");
+                g_deviceLost = true;
+            }
+            return TRUE;
+
+        case WM_ENDSESSION:
+            if (wParam) { g_running = false; PostQuitMessage(0); }
+            return 0;
+
+        default:
+            return DefWindowProc(hwnd, msg, wParam, lParam);
+    }
+}
+
+static HWND CreateInvisibleTargetWindow(HINSTANCE hInstance) {
+    const wchar_t* className = L"SteamAnywhereTarget";
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(WNDCLASSEXW);
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = hInstance;
+    wc.lpszClassName = className;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassExW(&wc);
+
+    g_targetRect = ResolveTargetRect();
+    Log(L"Target rect resolved");
+
+    DWORD exStyle = WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT
+                  | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+
+    HWND hwnd = CreateWindowExW(
+        exStyle, className, L"SteamAnywhere",
+        WS_POPUP,
+        g_targetRect.x, g_targetRect.y, g_targetRect.w, g_targetRect.h,
+        nullptr, nullptr, hInstance, nullptr
+    );
+
+    SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    return hwnd;
+}
+
+// ---------------- entry point ----------------
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+    ParseArgs();
+
+    if (g_cfg.showHelp) { ShowHelp(); return 0; }
+    if (g_cfg.listMonitors) { ShowMonitorList(); return 0; }
+
+    Log(L"Starting with monitor=" + g_cfg.monitorSelector +
+        L" timer=" + std::to_wstring(g_cfg.timerSeconds) +
+        L" fps=" + std::to_wstring(g_cfg.fps));
+
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"SteamAnywhere_SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        Log(L"Another instance is already running, exiting");
+        if (mutex) CloseHandle(mutex);
+        return 0;
+    }
+
+    g_hwnd = CreateInvisibleTargetWindow(hInstance);
+    if (!g_hwnd || !CreateD3DDevice(g_hwnd)) {
+        Log(L"Failed to create window or D3D device");
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
+
+    ULONGLONG startTick = GetTickCount64();
+    ULONGLONG frameDelayMs = 1000 / (ULONGLONG)g_cfg.fps;
+
+    MSG msg = {};
+    while (g_running) {
+        while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) g_running = false;
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+        }
+        if (!g_running) break;
+
+        if (g_cfg.timerSeconds > 0) {
+            ULONGLONG elapsedSec = (GetTickCount64() - startTick) / 1000;
+            if (elapsedSec >= (ULONGLONG)g_cfg.timerSeconds) {
+                Log(L"Timer elapsed, closing");
+                break;
+            }
+        }
+
+        if (g_deviceLost) {
+            if (RecoverDevice(g_hwnd)) {
+                g_deviceLost = false;
+            } else {
+                Sleep(500);
+                continue;
+            }
+        }
+
+        HRESULT hr = g_pDevice->TestCooperativeLevel();
+        if (hr == D3DERR_DEVICENOTRESET) { g_deviceLost = true; continue; }
+        if (hr == D3DERR_DEVICELOST) { Sleep(100); continue; }
+
+        g_pDevice->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_ARGB(0, 0, 0, 0), 1.0f, 0);
+        g_pDevice->Present(nullptr, nullptr, nullptr, nullptr);
+
+        Sleep((DWORD)frameDelayMs);
+    }
+
+    Log(L"Shutting down");
+    ReleaseD3DDevice();
+    if (g_pD3D) { g_pD3D->Release(); g_pD3D = nullptr; }
+    if (mutex) CloseHandle(mutex);
+    if (g_logFile.is_open()) g_logFile.close();
+    return 0;
+}

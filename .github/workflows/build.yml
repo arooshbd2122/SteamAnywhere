@@ -1,0 +1,40 @@
+name: Build SteamAnywhere.exe
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'src/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch: {}   # lets you trigger it manually from the Actions tab too
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Compile dummy_overlay.cpp
+        run: |
+          cl /O2 /MT /EHsc src\dummy_overlay.cpp d3d9.lib user32.lib gdi32.lib shcore.lib shell32.lib /Fe:SteamAnywhere.exe /link /SUBSYSTEM:WINDOWS
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SteamAnywhere
+          path: SteamAnywhere.exe
+
+      # Only runs when you push a tag like "v1.0" — creates a proper GitHub
+      # Release with the exe attached, so you have a permanent download link.
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: SteamAnywhere.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
