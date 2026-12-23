@@ -38,6 +38,7 @@
 // BUILD (MinGW-w64):
 //   g++ dummy_overlay_v3.cpp -o SteamAnywhere.exe -ld3d9 -lgdi32 -luser32 -lshcore -lshell32 -mwindows -O2 -static
 
+#define NOMINMAX
 #include <windows.h>
 #include <d3d9.h>
 #include <shellscalingapi.h>
@@ -47,6 +48,7 @@
 #include <fstream>
 #include <sstream>
 #include <algorithm>
+#include <cwctype>
 
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "shcore.lib")
