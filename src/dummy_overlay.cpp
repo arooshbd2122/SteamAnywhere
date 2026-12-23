@@ -358,15 +358,18 @@ static bool CreateD3DDevice(HWND hwnd) {
     pp.BackBufferFormat = D3DFMT_UNKNOWN;
     pp.PresentationInterval = D3DPRESENT_INTERVAL_ONE;
 
+    Log(L"Calling CreateDevice (HWVP)...");
     HRESULT hr = g_pD3D->CreateDevice(
         D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
         D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &g_pDevice);
+    Log(L"CreateDevice (HWVP) returned hr=0x" + std::to_wstring((unsigned long)hr));
 
     if (FAILED(hr)) {
         Log(L"HWVP device creation failed, falling back to software VP");
         hr = g_pD3D->CreateDevice(
             D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
             D3DCREATE_SOFTWARE_VERTEXPROCESSING, &pp, &g_pDevice);
+        Log(L"CreateDevice (software VP) returned hr=0x" + std::to_wstring((unsigned long)hr));
     }
 
     return SUCCEEDED(hr);
@@ -436,11 +439,15 @@ static HWND CreateInvisibleTargetWindow(HINSTANCE hInstance) {
     RegisterClassExW(&wc);
 
     g_targetRect = ResolveTargetRect();
-    Log(L"Target rect resolved");
+    Log(L"Target rect resolved: x=" + std::to_wstring(g_targetRect.x) +
+        L" y=" + std::to_wstring(g_targetRect.y) +
+        L" w=" + std::to_wstring(g_targetRect.w) +
+        L" h=" + std::to_wstring(g_targetRect.h));
 
     DWORD exStyle = WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT
                   | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
 
+    Log(L"Calling CreateWindowExW...");
     HWND hwnd = CreateWindowExW(
         exStyle, className, L"SteamAnywhere",
         WS_POPUP,
@@ -448,14 +455,22 @@ static HWND CreateInvisibleTargetWindow(HINSTANCE hInstance) {
         nullptr, nullptr, hInstance, nullptr
     );
 
+    if (!hwnd) {
+        Log(L"CreateWindowExW FAILED, GetLastError=" + std::to_wstring(GetLastError()));
+        return nullptr;
+    }
+    Log(L"Window created successfully");
+
     SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA);
+    Log(L"SetLayeredWindowAttributes done");
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    Log(L"ShowWindow done");
     return hwnd;
 }
 
 // ---------------- entry point ----------------
 
-int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+static int RunApp(HINSTANCE hInstance) {
     ParseArgs();
 
     if (g_cfg.showHelp) { ShowHelp(); return 0; }
@@ -480,11 +495,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     }
 
     g_hwnd = CreateInvisibleTargetWindow(hInstance);
-    if (!g_hwnd || !CreateD3DDevice(g_hwnd)) {
-        Log(L"Failed to create window or D3D device");
+    if (!g_hwnd) {
+        Log(L"Window creation failed, aborting");
         if (mutex) CloseHandle(mutex);
         return 1;
     }
+    if (!CreateD3DDevice(g_hwnd)) {
+        Log(L"D3D device creation failed (both HWVP and software VP), aborting");
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
+    Log(L"D3D device created successfully, entering main loop");
 
     ULONGLONG startTick = GetTickCount64();
     ULONGLONG frameDelayMs = 1000 / (ULONGLONG)g_cfg.fps;
@@ -538,4 +559,25 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
     if (mutex) CloseHandle(mutex);
     if (g_logFile.is_open()) g_logFile.close();
     return 0;
+}
+
+int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int) {
+    // Structured exception handling wrapper: if anything in RunApp hard
+    // crashes (access violation, etc.) instead of failing gracefully, this
+    // catches it and writes the exception code to the log before exiting,
+    // rather than the process just vanishing with no clue why.
+    __try {
+        return RunApp(hInstance);
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {
+        wchar_t buf[128];
+        swprintf_s(buf, L"CRASH caught, exception code=0x%08X", GetExceptionCode());
+        g_cfg.logging = true; // force this one line out even if -log wasn't passed
+        Log(buf);
+        MessageBoxW(nullptr,
+            L"SteamAnywhere crashed. A crash log was written to "
+            L"%TEMP%\\SteamAnywhere.log — check it or share it for help.",
+            L"SteamAnywhere — Crash", MB_OK | MB_ICONERROR);
+        return 1;
+    }
 }
